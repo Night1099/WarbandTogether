@@ -23,15 +23,19 @@ static HINSTANCE  g_dll_instance = NULL;
 static coop_mode_t g_mode = COOP_HOST;
 static volatile LONG g_crash_handling = 0;
 
-/* Watchdog state */
+/* Watchdog state. Thread-affine setup waits for the first heartbeat:
+   crash_init runs in DllMain on the winmm loader's short-lived thread,
+   not on the game's main thread, so its current thread is the wrong one. */
 static volatile LONG g_heartbeat = 0;
 static HANDLE g_main_thread = NULL;
+static DWORD  g_main_thread_id = 0;
 static HANDLE g_watchdog_thread = NULL;
 static volatile LONG g_watchdog_running = 0;
 
 static LONG CALLBACK crash_veh_handler(PEXCEPTION_POINTERS pExInfo);
 static void make_crash_path(char *buf, int buf_size, const char *ext);
-static void write_minidump(PEXCEPTION_POINTERS pExInfo, const char *path);
+static void write_minidump(PEXCEPTION_POINTERS pExInfo, DWORD thread_id,
+                           const char *path);
 static void write_text_report(PEXCEPTION_POINTERS pExInfo, const char *path,
                               const char *dmp_path);
 
@@ -40,6 +44,18 @@ static void write_text_report(PEXCEPTION_POINTERS pExInfo, const char *path,
 /* ------------------------------------------------------------------ */
 
 void crash_heartbeat(void) {
+    /* Runs on the game's main thread (frame hook). The handle is published
+       before the first beat, and the watchdog acts only after a beat. */
+    if (!g_main_thread) {
+        ULONG stack_size = 32768;  /* room for the VEH on a stack overflow */
+        HANDLE h = NULL;
+        SetThreadStackGuarantee(&stack_size);
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
+                        GetCurrentProcess(), &h,
+                        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0);
+        g_main_thread_id = GetCurrentThreadId();
+        InterlockedExchangePointer((PVOID volatile *)&g_main_thread, h);
+    }
     InterlockedIncrement(&g_heartbeat);
 }
 
@@ -59,11 +75,13 @@ static DWORD WINAPI watchdog_thread(LPVOID param) {
             if (InterlockedCompareExchange(&g_crash_handling, 1, 0) != 0)
                 break;
 
-            SuspendThread(g_main_thread);
+            if (SuspendThread(g_main_thread) == (DWORD)-1) {
+                g_crash_handling = 0;
+                crash_watchdog_rearm(&wd, g_heartbeat);
+                continue;
+            }
             ctx.ContextFlags = CONTEXT_FULL;
-            GetThreadContext(g_main_thread, &ctx);
-
-            {
+            if (GetThreadContext(g_main_thread, &ctx)) {
                 EXCEPTION_RECORD rec;
                 EXCEPTION_POINTERS ep;
                 memset(&rec, 0, sizeof(rec));
@@ -74,7 +92,7 @@ static DWORD WINAPI watchdog_thread(LPVOID param) {
 
                 make_crash_path(dmp_path, MAX_PATH, ".dmp");
                 make_crash_path(txt_path, MAX_PATH, ".txt");
-                write_minidump(&ep, dmp_path);
+                write_minidump(&ep, g_main_thread_id, dmp_path);
                 write_text_report(&ep, txt_path, dmp_path);
             }
             { extern void coop_flush_log(void); coop_flush_log(); }
@@ -88,15 +106,10 @@ static DWORD WINAPI watchdog_thread(LPVOID param) {
 }
 
 void crash_init(HINSTANCE dll_instance, coop_mode_t mode) {
-    ULONG stack_size = 32768;
     g_dll_instance = dll_instance;
     g_mode = mode;
-    SetThreadStackGuarantee(&stack_size);
     g_veh_handle = AddVectoredExceptionHandler(1, crash_veh_handler);
 
-    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
-                    GetCurrentProcess(), &g_main_thread,
-                    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0);
     g_watchdog_running = 1;
     g_watchdog_thread = CreateThread(NULL, 0, watchdog_thread, NULL, 0, NULL);
 }
@@ -157,7 +170,8 @@ typedef struct {
 #define MINI_WITH_DATA_SEGS   0x00000001
 #define MINI_WITH_THREAD_INFO 0x00001000
 
-static void write_minidump(PEXCEPTION_POINTERS pExInfo, const char *path) {
+static void write_minidump(PEXCEPTION_POINTERS pExInfo, DWORD thread_id,
+                           const char *path) {
     HMODULE hDbgHelp;
     MiniDumpWriteDump_t pMiniDumpWriteDump;
     HANDLE hFile;
@@ -172,7 +186,7 @@ static void write_minidump(PEXCEPTION_POINTERS pExInfo, const char *path) {
     hFile = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile == INVALID_HANDLE_VALUE) { FreeLibrary(hDbgHelp); return; }
 
-    mei.ThreadId = GetCurrentThreadId();
+    mei.ThreadId = thread_id;  /* the thread pExInfo's context belongs to */
     mei.ExceptionPointers = pExInfo;
     mei.ClientPointers = FALSE;  /* in-process handler, not a debugger */
 
@@ -304,7 +318,7 @@ static LONG CALLBACK crash_veh_handler(PEXCEPTION_POINTERS pExInfo) {
         char txt_path[MAX_PATH];
         make_crash_path(dmp_path, MAX_PATH, ".dmp");
         make_crash_path(txt_path, MAX_PATH, ".txt");
-        write_minidump(pExInfo, dmp_path);
+        write_minidump(pExInfo, GetCurrentThreadId(), dmp_path);
         write_text_report(pExInfo, txt_path, dmp_path);
     }
     { extern void coop_flush_log(void); coop_flush_log(); }
