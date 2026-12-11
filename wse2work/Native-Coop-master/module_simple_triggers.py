@@ -180,13 +180,20 @@ simple_triggers = [
   # (Presentations do not render on the MP campaign map -- game menus do,
   # same as the coop encounter menus.) The menu lists every available pool
   # slot; the initiator's auto-connect is handled by the
-  # $g_coop_battle_connect_pending trigger below.
+  # $g_coop_battle_connect_pending trigger below. With no battle listed,
+  # B says so instead of doing nothing.
   (0,
    [
-    (eq, "$g_coop_battle_available", 1),
+    (game_in_multiplayer_mode),
+    (neg|multiplayer_is_server),
     (eq, "$g_coop_captive", 0),
     (key_clicked, key_b),
-    (jump_to_menu, "mnu_coop_join_battle"),
+    (try_begin),
+      (eq, "$g_coop_battle_available", 1),
+      (jump_to_menu, "mnu_coop_join_battle"),
+    (else_try),
+      (display_message, "@No battle is open to join right now."),
+    (try_end),
    ]),
 
   # Debug launcher: Ctrl + left click on the map moves the own party there.
