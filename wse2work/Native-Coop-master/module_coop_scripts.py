@@ -1777,13 +1777,21 @@ coop_scripts = [
           (try_end),
         (else_try),
           (eq, ":event_subtype", coop_event_end_battle),
+          # Admin-only, server-verified: the escape menu offers End Battle
+          # to admins alone, so a request from anyone else is forged.
           (try_begin),
-            (eq, "$coop_battle_started", 1),
-            (call_script, "script_coop_copy_parties_to_file_mp"),
-          (try_end),
-          (try_begin),
-            (neg|multiplayer_is_dedicated_server),
-            (finish_mission,0), #alway end
+            (player_is_admin, ":player_no"),
+            (try_begin),
+              (eq, "$coop_battle_started", 1),
+              (call_script, "script_coop_copy_parties_to_file_mp"),
+            (try_end),
+            (try_begin),
+              (neg|multiplayer_is_dedicated_server),
+              (finish_mission,0), #alway end
+            (try_end),
+          (else_try),
+            (str_store_player_username, s1, ":player_no"),
+            (display_message, "@[END BATTLE] rejected: {s1} is not an admin"),
           (try_end),
         (else_try),
           (eq, ":event_subtype", coop_event_battle_retreat),
